@@ -1,6 +1,6 @@
 name: env-probe
 
-# Manual-only probe. Prints measured runner facts and pulls public images.
+# Manual-only probe. Writes measured runner facts to the job summary and pulls public images.
 on:
   workflow_dispatch:
 
@@ -14,35 +14,47 @@ jobs:
     steps:
       - name: System specs
         run: |
-          echo "== os =="; . /etc/os-release; echo "$PRETTY_NAME"
-          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
-          echo "== kernel =="; uname -srm
-          echo "== cpu =="; nproc; grep -m1 'model name' /proc/cpuinfo
-          echo "== memory =="; free -m; cat /sys/fs/cgroup/memory.max 2>/dev/null || true
-          echo "== disk =="; df -h / /mnt /tmp 2>/dev/null || true
-          echo "== block devices =="; lsblk -o NAME,SIZE,MOUNTPOINT | head -20
-      - name: Docker
-        run: |
-          docker version --format 'client={{.Client.Version}} server={{.Server.Version}}'
-          docker info --format 'cpus={{.NCPU}} mem_bytes={{.MemTotal}} driver={{.Driver}} root={{.DockerRootDir}} runtimes={{.Runtimes}}'
-          docker system df
+          {
+            echo "## Runner facts"
+            echo ""
+            echo "| item | measured |"
+            echo "|---|---|"
+            echo "| os | $(. /etc/os-release; echo "$PRETTY_NAME") |"
+            echo "| image | ${ImageOS:-?} ${ImageVersion:-?} |"
+            echo "| kernel | $(uname -srm) |"
+            echo "| vCPU (nproc) | $(nproc) |"
+            echo "| cpu model | $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//') |"
+            echo "| mem total | $(free -m | awk '/^Mem:/{print $2" MiB"}') |"
+            echo "| cgroup memory.max | $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a) |"
+            echo "| cgroup cpu.max | $(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo n/a) |"
+            echo "| disk / | $(df -h / | awk 'NR==2{print $2" total, "$4" avail"}') |"
+            echo "| disk /mnt | $(df -h /mnt 2>/dev/null | awk 'NR==2{print $2" total, "$4" avail"}' || echo none) |"
+            echo "| docker server | $(docker version --format '{{.Server.Version}}') |"
+            echo "| docker cpus | $(docker info --format '{{.NCPU}}') |"
+            echo "| docker mem bytes | $(docker info --format '{{.MemTotal}}') |"
+            echo "| storage driver | $(docker info --format '{{.Driver}}') |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h / /mnt 2>/dev/null || df -h /
       - name: Pull public images
         run: |
+          echo "| image | result | seconds |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
           for img in python:3.13-slim-trixie nvidia/cuda:12.6.3-devel-ubuntu24.04 pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime; do
-            echo "--- pulling $img"
             s=$SECONDS
-            if docker pull -q "$img" >/dev/null; then echo "pull ok: $img in $((SECONDS-s))s"; else echo "pull FAILED: $img"; fi
+            if docker pull -q "$img" >/dev/null 2>&1; then r=ok; else r=FAILED; fi
+            echo "| $img | $r | $((SECONDS-s)) |" >> "$GITHUB_STEP_SUMMARY"
+            echo "pull $img -> $r in $((SECONDS-s))s"
           done
-          docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+          { echo ""; echo "### Images now on disk"; echo '```'; docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           docker system df
       - name: Disk write test
         run: |
-          mkdir -p /mnt/probe 2>/dev/null || mkdir -p /tmp/probe
+          mkdir -p /mnt/probe 2>/dev/null || true
           D=/mnt/probe; [ -d /mnt/probe ] || D=/tmp/probe
-          df -h "$D"
           s=$SECONDS
           docker run --rm -v "$D":/probe alpine:3.21 sh -c 'dd if=/dev/zero of=/probe/big.bin bs=1M count=12000 conv=fsync 2>&1 | tail -1; ls -l /probe/big.bin; rm -f /probe/big.bin'
-          echo "write+delete 12000 MiB took $((SECONDS-s))s"
+          echo "write+delete 12000 MiB in $((SECONDS-s))s"
+          { echo ""; echo "| disk write test | 12000 MiB in $((SECONDS-s))s on $D |"; echo "| disk after | $(df -h "$D" | awk 'NR==2{print $2" total, "$4" avail"}') |"; } >> "$GITHUB_STEP_SUMMARY"
           df -h "$D"
       - name: Container sanity
         run: |
